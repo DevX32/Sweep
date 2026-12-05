@@ -298,6 +298,17 @@ fn split_command(s: &str) -> (String, Vec<String>) {
         }
     } else if let Some(idx) = s.to_lowercase().find(".exe") {
         (s[..idx + 4].to_string(), &s[idx + 4..])
+    } else if let Some(idx) = {
+        let l = s.to_lowercase();
+        [".bat", ".cmd"]
+            .iter()
+            .filter_map(|e| {
+                let end = l.find(e)? + e.len();
+                (end == l.len() || l[end..].starts_with(char::is_whitespace)).then_some(end)
+            })
+            .min()
+    } {
+        (s[..idx].to_string(), &s[idx..])
     } else {
         match s.find(char::is_whitespace) {
             Some(i) => (s[..i].to_string(), &s[i..]),
@@ -368,6 +379,23 @@ pub(crate) fn run_uninstall_command(uninstall: &str) -> Result<std::process::Chi
             .args(&args)
             .spawn()
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command;
+
+    #[test]
+    fn split_uninstall_commands() {
+        let s = |x: &str| split_command(x);
+        assert_eq!(s(r#"C:\App\uninstall.exe /S"#), (r"C:\App\uninstall.exe".into(), vec!["/S".into()]));
+        assert_eq!(s(r#""C:\Program Files\App\uninstall.exe" /S"#), (r"C:\Program Files\App\uninstall.exe".into(), vec!["/S".into()]));
+        assert_eq!(s(r"C:\Program Files\App\uninstall.exe /S"), (r"C:\Program Files\App\uninstall.exe".into(), vec!["/S".into()]));
+        assert_eq!(s(r"C:\Program Files\App\uninstall.cmd /S"), (r"C:\Program Files\App\uninstall.cmd".into(), vec!["/S".into()]));
+        assert_eq!(s(r"C:\Program Files\App\uninstall.bat"), (r"C:\Program Files\App\uninstall.bat".into(), vec![]));
+        assert_eq!(s(r#""C:\Program Files\App\uninstall.cmd" /S"#), (r"C:\Program Files\App\uninstall.cmd".into(), vec!["/S".into()]));
+        assert_eq!(s(r"MsiExec.exe /X{GUID}"), ("MsiExec.exe".into(), vec!["/X{GUID}".into()]));
     }
 }
 

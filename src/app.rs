@@ -572,6 +572,7 @@ impl SweepApp {
             total,
             done: 0,
             errors: vec![],
+            skipped: 0,
         });
         self.status = format!("Deleting {} leftovers...", total);
     }
@@ -604,6 +605,14 @@ impl SweepApp {
                     let Some(item) = self.pending_leftovers.pop_front() else {
                         break;
                     };
+                    if matches!(item.kind.as_str(), "file" | "dir")
+                        && !PathBuf::from(&item.path).exists()
+                    {
+                        let job = self.job.as_mut().unwrap();
+                        job.done += 1;
+                        job.skipped += 1;
+                        continue;
+                    }
                     let ok = match item.kind.as_str() {
                         "file" => std::fs::remove_file(&item.path).map_err(|e| e.to_string()),
                         "dir" => std::fs::remove_dir_all(&item.path).map_err(|e| e.to_string()),
@@ -652,12 +661,17 @@ impl SweepApp {
     fn finish_job(&mut self, job: Job) {
         match job.kind {
             JobKind::LeftoverDelete => {
-                let deleted = job.done - job.errors.len();
+                let deleted = job.done - job.errors.len() - job.skipped;
+                let skipped_note = if job.skipped > 0 {
+                    format!(", {} already gone", job.skipped)
+                } else {
+                    String::new()
+                };
                 let msg = if job.errors.is_empty() {
-                    format!("Deleted {} leftover items.", deleted)
+                    format!("Deleted {} leftover items{}.", deleted, skipped_note)
                 } else {
                     format!(
-                        "Deleted {} items, {} errors (first: {})",
+                        "Deleted {} items, {} errors{skipped_note} (first: {})",
                         deleted,
                         job.errors.len(),
                         job.errors[0]
@@ -827,6 +841,7 @@ impl SweepApp {
             total,
             done: 0,
             errors: vec![],
+            skipped: 0,
         });
         self.status = format!("Deleting {} junk items...", total);
     }

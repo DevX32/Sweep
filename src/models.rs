@@ -106,6 +106,7 @@ pub(crate) struct Job {
     pub(crate) total: usize,
     pub(crate) done: usize,
     pub(crate) errors: Vec<String>,
+    pub(crate) skipped: usize,
 }
 
 pub(crate) struct SweepApp {
