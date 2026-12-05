@@ -725,19 +725,26 @@ pub(crate) fn leftovers_modal(ui: &mut Ui<'_>, this: &mut SweepApp) {
     });
 }
 
+fn launch_tool(prog: &str) {
+    let _ = Command::new("cmd")
+        .creation_flags(0x0800_0000)
+        .args(["/C", "start", "", prog])
+        .spawn();
+}
+
 pub(crate) fn tools_rows(ui: &mut Ui<'_>) {
     ui.row().gap(8).children(|ui| {
         if ui.button("Services").outline().clicked() {
-            let _ = Command::new("services.msc").spawn();
+            launch_tool("services.msc");
         }
         if ui.button("Task Scheduler").outline().clicked() {
-            let _ = Command::new("taskschd.msc").spawn();
+            launch_tool("taskschd.msc");
         }
         if ui.button("System Config").outline().clicked() {
-            let _ = Command::new("msconfig").spawn();
+            launch_tool("msconfig");
         }
         if ui.button("Registry Editor").outline().clicked() {
-            let _ = Command::new("regedit").spawn();
+            launch_tool("regedit");
         }
     });
     ui.row().gap(8).children(|ui| {
@@ -745,10 +752,10 @@ pub(crate) fn tools_rows(ui: &mut Ui<'_>) {
             let _ = Command::new("cleanmgr").spawn();
         }
         if ui.button("Device Manager").outline().clicked() {
-            let _ = Command::new("devmgmt.msc").spawn();
+            launch_tool("devmgmt.msc");
         }
         if ui.button("Programs & Features").outline().clicked() {
-            let _ = Command::new("appwiz.cpl").spawn();
+            launch_tool("appwiz.cpl");
         }
         if ui.button("Windows Update").outline().clicked() {
             let _ = Command::new("cmd")
@@ -762,10 +769,10 @@ pub(crate) fn tools_rows(ui: &mut Ui<'_>) {
             let _ = Command::new("msinfo32").spawn();
         }
         if ui.button("Event Viewer").outline().clicked() {
-            let _ = Command::new("eventvwr.msc").spawn();
+            launch_tool("eventvwr.msc");
         }
         if ui.button("Defragment").outline().clicked() {
-            let _ = Command::new("dfrgui").spawn();
+            launch_tool("dfrgui");
         }
         if ui.button("Command Prompt").outline().clicked() {
             let _ = Command::new("cmd").spawn();

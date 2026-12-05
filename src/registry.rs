@@ -686,7 +686,7 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 pub(crate) fn fetch_latest_update() -> Result<Option<UpdateInfo>, String> {
     let out = Command::new("powershell")
         .creation_flags(0x0800_0000)
-        .args(["-NoProfile", "-Command", "try { $r = Invoke-RestMethod 'https://api.github.com/repos/DevX32/Sweep/releases/latest' -Headers @{ 'User-Agent' = 'Sweep' }; $a = $r.assets | Where-Object { $_.name -eq 'Sweep-Setup.exe' } | Select-Object -First 1; Write-Output ($r.tag_name + '|' + $a.browser_download_url + '|' + $r.html_url) } catch { Write-Output '' }"])
+        .args(["-NoProfile", "-Command", "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { $r = Invoke-RestMethod 'https://api.github.com/repos/DevX32/Sweep/releases/latest' -Headers @{ 'User-Agent' = 'Sweep' }; $a = $r.assets | Where-Object { $_.name -eq 'Sweep-Setup.exe' } | Select-Object -First 1; Write-Output ($r.tag_name + '|' + $a.browser_download_url + '|' + $r.html_url) } catch { Write-Output '' }"])
         .output()
         .map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&out.stdout);

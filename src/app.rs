@@ -324,7 +324,7 @@ impl SweepApp {
         };
         let file = format!("Sweep-Setup-{}.exe", u.version.trim_start_matches('v'));
         let script = format!(
-            "Invoke-WebRequest '{}' -OutFile \"$env:TEMP\\{}\" ; Start-Process \"$env:TEMP\\{}\"",
+            "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest '{}' -UseBasicParsing -OutFile \"$env:TEMP\\{}\" ; Start-Process \"$env:TEMP\\{}\"",
             u.download_url, file, file
         );
         match Command::new("powershell")

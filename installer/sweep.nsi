@@ -41,7 +41,7 @@ Section "Sweep (required)" SecMain
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "InstallLocation" "$INSTDIR"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "DisplayIcon" "$INSTDIR\logo.ico"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "Publisher" "Sweep"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "DisplayVersion" "0.1.0"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "DisplayVersion" "0.1.2"
     WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "NoModify" 1
     WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Sweep" "NoRepair" 1
 SectionEnd
