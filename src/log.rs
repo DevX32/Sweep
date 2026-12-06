@@ -16,14 +16,16 @@ pub(crate) fn load_backups() -> Vec<String> {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("sweep-backup-") && name.ends_with(".reg") {
-                out.push(e.path().to_string_lossy().to_string());
+                let modified = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                out.push((modified, e.path().to_string_lossy().to_string()));
             }
         }
     }
-    out.sort();
-    out.reverse();
-    out.truncate(200);
-    out
+    out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    out.into_iter().take(200).map(|(_, p)| p).collect()
 }
 pub(crate) fn append_log(msg: &str) {
     use std::io::Write;

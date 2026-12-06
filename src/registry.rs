@@ -24,17 +24,29 @@ pub(crate) fn root_name(h: winreg::HKEY) -> &'static str {
     }
 }
 
-pub(crate) fn backup_regkey(full: &str) -> Result<String, String> {
-    let parts: Vec<&str> = full.splitn(3, '\\').collect();
-    if parts.len() < 3 {
+fn split_reg_path(full: &str) -> Result<(&str, &str), String> {
+    let (root, rest) = full.split_once('\\').ok_or("bad reg path")?;
+    if rest.is_empty() || rest.ends_with('\\') {
         return Err("bad reg path".into());
     }
-    let root = parts[0];
-    let rest = parts[2];
-    let file = std::env::temp_dir().join(format!(
-        "sweep-backup-{}.reg",
-        rest.replace('\\', "_").chars().take(80).collect::<String>()
-    ));
+    Ok((root, rest))
+}
+
+pub(crate) fn backup_regkey(full: &str) -> Result<String, String> {
+    let (root, rest) = split_reg_path(full)?;
+    let slug: String = rest
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(80)
+        .collect();
+    let slug = slug.trim_end_matches(['.', ' ']);
+    let file = std::env::temp_dir().join(format!("sweep-backup-{}.reg", slug));
     let out = Command::new("reg")
         .creation_flags(0x0800_0000)
         .args([
@@ -53,16 +65,12 @@ pub(crate) fn backup_regkey(full: &str) -> Result<String, String> {
 }
 
 pub(crate) fn delete_regkey(full: &str) -> Result<(), String> {
-    let parts: Vec<&str> = full.splitn(3, '\\').collect();
-    if parts.len() < 3 {
-        return Err("bad reg path".into());
-    }
-    let root = match parts[0] {
+    let (root, rest) = split_reg_path(full)?;
+    let root = match root {
         "HKLM" => HKEY_LOCAL_MACHINE,
         "HKCU" => HKEY_CURRENT_USER,
         _ => return Err("unknown root".into()),
     };
-    let rest = parts[2];
     let (parent, leaf) = rest.rsplit_once('\\').unwrap_or((rest, ""));
     if leaf.is_empty() {
         return Err("refusing to delete root".into());
@@ -77,7 +85,13 @@ pub(crate) fn delete_regkey(full: &str) -> Result<(), String> {
 
 pub(crate) fn delete_startup_entry(e: &StartupEntry) -> Result<(), String> {
     if e.location.contains("StartupFolder") {
-        return std::fs::remove_file(&e.command).map_err(|e| e.to_string());
+        let p = PathBuf::from(&e.command);
+        let r = if p.is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        return r.map_err(|e| e.to_string());
     }
     let parts: Vec<&str> = e.location.splitn(2, '\\').collect();
     if parts.len() < 2 {
@@ -130,6 +144,7 @@ pub(crate) fn load_apps(show_system_components: bool) -> Vec<AppEntry> {
             let uninstall: String = sub.get_value("UninstallString").unwrap_or_default();
             let quiet: String = sub.get_value("QuietUninstallString").unwrap_or_default();
             let install_location: String = sub.get_value("InstallLocation").unwrap_or_default();
+            let install_location = install_location.trim().trim_matches('"').to_string();
             let display_icon: String = sub.get_value("DisplayIcon").unwrap_or_default();
             let size_kb: u64 = sub.get_value::<u32, _>("EstimatedSize").unwrap_or(0) as u64;
             let system_component: u32 = sub.get_value("SystemComponent").unwrap_or(0);
@@ -296,10 +311,10 @@ fn split_command(s: &str) -> (String, Vec<String>) {
             Some(end) => (stripped[..end].to_string(), &stripped[end + 1..]),
             None => (stripped.to_string(), ""),
         }
-    } else if let Some(idx) = s.to_lowercase().find(".exe") {
+    } else if let Some(idx) = s.to_ascii_lowercase().find(".exe") {
         (s[..idx + 4].to_string(), &s[idx + 4..])
     } else if let Some(idx) = {
-        let l = s.to_lowercase();
+        let l = s.to_ascii_lowercase();
         [".bat", ".cmd"]
             .iter()
             .filter_map(|e| {
@@ -347,8 +362,13 @@ fn fix_msiexec(program: &str, args: &mut [String]) {
     let base = program.rsplit(['\\', '/']).next().unwrap_or(program);
     if base.eq_ignore_ascii_case("msiexec.exe") || base.eq_ignore_ascii_case("msiexec") {
         for a in args.iter_mut() {
-            if a.len() > 2 && a[..2].eq_ignore_ascii_case("/I") && a[2..].starts_with('{') {
-                *a = format!("/X{}", &a[2..]);
+            if let Some(rest) = a
+                .get(..2)
+                .filter(|p| p.eq_ignore_ascii_case("/I"))
+                .and_then(|_| a.get(2..))
+                .filter(|r| r.starts_with('{'))
+            {
+                *a = format!("/X{}", rest);
             }
         }
     }
@@ -379,23 +399,6 @@ pub(crate) fn run_uninstall_command(uninstall: &str) -> Result<std::process::Chi
             .args(&args)
             .spawn()
             .map_err(|e| e.to_string())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_command;
-
-    #[test]
-    fn split_uninstall_commands() {
-        let s = |x: &str| split_command(x);
-        assert_eq!(s(r#"C:\App\uninstall.exe /S"#), (r"C:\App\uninstall.exe".into(), vec!["/S".into()]));
-        assert_eq!(s(r#""C:\Program Files\App\uninstall.exe" /S"#), (r"C:\Program Files\App\uninstall.exe".into(), vec!["/S".into()]));
-        assert_eq!(s(r"C:\Program Files\App\uninstall.exe /S"), (r"C:\Program Files\App\uninstall.exe".into(), vec!["/S".into()]));
-        assert_eq!(s(r"C:\Program Files\App\uninstall.cmd /S"), (r"C:\Program Files\App\uninstall.cmd".into(), vec!["/S".into()]));
-        assert_eq!(s(r"C:\Program Files\App\uninstall.bat"), (r"C:\Program Files\App\uninstall.bat".into(), vec![]));
-        assert_eq!(s(r#""C:\Program Files\App\uninstall.cmd" /S"#), (r"C:\Program Files\App\uninstall.cmd".into(), vec!["/S".into()]));
-        assert_eq!(s(r"MsiExec.exe /X{GUID}"), ("MsiExec.exe".into(), vec!["/X{GUID}".into()]));
     }
 }
 
@@ -440,6 +443,26 @@ pub(crate) fn load_startups() -> Vec<StartupEntry> {
             "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
             "HKLM",
         ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+            "HKLM",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+            "HKCU",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+            "HKLM",
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+            "HKLM",
+        ),
     ];
     for (root, path, root_s) in regs {
         let Ok(key) = RegKey::predef(root).open_subkey(path) else {
@@ -456,16 +479,29 @@ pub(crate) fn load_startups() -> Vec<StartupEntry> {
             });
         }
     }
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let p = PathBuf::from(appdata).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
-        if let Ok(rd) = std::fs::read_dir(&p) {
-            for e in rd.flatten() {
-                out.push(StartupEntry {
-                    name: e.file_name().to_string_lossy().to_string(),
-                    command: e.path().to_string_lossy().to_string(),
-                    location: "StartupFolder(CurrentUser)".into(),
-                });
+    for (var, location) in [
+        ("APPDATA", "StartupFolder(CurrentUser)"),
+        ("ProgramData", "StartupFolder(Common)"),
+    ] {
+        let Ok(base) = std::env::var(var) else {
+            continue;
+        };
+        let p = PathBuf::from(base).join("Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+        let Ok(rd) = std::fs::read_dir(&p) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if e.file_name()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("desktop.ini")
+            {
+                continue;
             }
+            out.push(StartupEntry {
+                name: e.file_name().to_string_lossy().to_string(),
+                command: e.path().to_string_lossy().to_string(),
+                location: location.into(),
+            });
         }
     }
 
@@ -475,57 +511,63 @@ pub(crate) fn load_startups() -> Vec<StartupEntry> {
 
 pub(crate) fn load_browser_exts() -> Vec<BrowserExt> {
     let mut out = vec![];
-    let mut roots: Vec<(String, PathBuf)> = vec![];
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        roots.push((
-            "Edge".into(),
-            PathBuf::from(&local).join("Microsoft\\Edge\\User Data\\Default\\Extensions"),
-        ));
-        roots.push((
-            "Chrome".into(),
-            PathBuf::from(&local).join("Google\\Chrome\\User Data\\Default\\Extensions"),
-        ));
-        roots.push((
-            "Brave".into(),
-            PathBuf::from(&local)
-                .join("BraveSoftware\\Brave-Browser\\User Data\\Default\\Extensions"),
-        ));
+        let roots = [
+            (
+                "Edge",
+                PathBuf::from(&local).join("Microsoft\\Edge\\User Data"),
+            ),
+            (
+                "Chrome",
+                PathBuf::from(&local).join("Google\\Chrome\\User Data"),
+            ),
+            (
+                "Brave",
+                PathBuf::from(&local).join("BraveSoftware\\Brave-Browser\\User Data"),
+            ),
+        ];
+        for (browser, root) in roots {
+            let Ok(rd) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for profile in rd.flatten() {
+                let ext_dir = profile.path().join("Extensions");
+                let Ok(erd) = std::fs::read_dir(&ext_dir) else {
+                    continue;
+                };
+                for e in erd.flatten() {
+                    out.push(BrowserExt {
+                        browser: browser.into(),
+                        id: e.file_name().to_string_lossy().to_string(),
+                        path: e.path().to_string_lossy().to_string(),
+                    });
+                }
+            }
+        }
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
-        roots.push((
-            "Firefox".into(),
-            PathBuf::from(&appdata).join("Mozilla\\Firefox\\Profiles"),
-        ));
-    }
-    for (browser, root) in roots {
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        if browser == "Firefox" {
+        let root = PathBuf::from(&appdata).join("Mozilla\\Firefox\\Profiles");
+        if let Ok(rd) = std::fs::read_dir(&root) {
             for profile in rd.flatten() {
                 let ext_dir = profile.path().join("extensions");
                 if let Ok(erd) = std::fs::read_dir(&ext_dir) {
                     for e in erd.flatten() {
                         out.push(BrowserExt {
-                            browser: browser.clone(),
+                            browser: "Firefox".into(),
                             id: e.file_name().to_string_lossy().to_string(),
                             path: e.path().to_string_lossy().to_string(),
                         });
                     }
                 }
             }
-            continue;
-        }
-        for e in rd.flatten() {
-            let p = e.path();
-            let id = e.file_name().to_string_lossy().to_string();
-            out.push(BrowserExt {
-                browser: browser.clone(),
-                id,
-                path: p.to_string_lossy().to_string(),
-            });
         }
     }
+    out.sort_by(|a, b| {
+        a.browser
+            .to_lowercase()
+            .cmp(&b.browser.to_lowercase())
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+    });
     out
 }
 
@@ -569,9 +611,9 @@ pub(crate) fn load_processes() -> Vec<ProcessEntry> {
             continue;
         };
         let memory_kb: u64 = f[4]
-            .trim()
-            .trim_end_matches(" K")
-            .replace(',', "")
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
             .parse()
             .unwrap_or(0);
         out.push(ProcessEntry {
@@ -590,7 +632,7 @@ pub(crate) fn load_services() -> Vec<ServiceEntry> {
     let mut cur: Option<ServiceEntry> = None;
     let Ok(res) = Command::new("sc")
         .creation_flags(0x0800_0000)
-        .arg("query")
+        .args(["query", "type=", "service", "state=", "all"])
         .output()
     else {
         return out;
@@ -607,16 +649,22 @@ pub(crate) fn load_services() -> Vec<ServiceEntry> {
                 state: String::new(),
             });
         } else if let Some(s) = cur.as_mut() {
-            if let Some(v) = t.strip_prefix("DISPLAY_NAME:") {
-                s.display_name = v.trim().to_string();
-            } else if let Some(v) = t.strip_prefix("STATE:") {
-                s.state = v.split_whitespace().last().unwrap_or("").to_string();
+            let Some((key, value)) = t.split_once(':') else {
+                continue;
+            };
+            match key.trim() {
+                "DISPLAY_NAME" => s.display_name = value.trim().to_string(),
+                "STATE" => {
+                    s.state = value.split_whitespace().last().unwrap_or("").to_string();
+                }
+                _ => {}
             }
         }
     }
     if let Some(s) = cur {
         out.push(s);
     }
+    out.sort_by_key(|s| s.name.to_lowercase());
     out
 }
 
@@ -800,5 +848,55 @@ unsafe fn icon_to_bitmap(hicon: HICON) -> Option<cpui::Bitmap> {
             DeleteObject(iconinfo.hbmMask);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_command;
+
+    #[test]
+    fn split_uninstall_commands() {
+        let s = |x: &str| split_command(x);
+        assert_eq!(
+            s(r#"C:\App\uninstall.exe /S"#),
+            (r"C:\App\uninstall.exe".into(), vec!["/S".into()])
+        );
+        assert_eq!(
+            s(r#""C:\Program Files\App\uninstall.exe" /S"#),
+            (
+                r"C:\Program Files\App\uninstall.exe".into(),
+                vec!["/S".into()]
+            )
+        );
+        assert_eq!(
+            s(r"C:\Program Files\App\uninstall.exe /S"),
+            (
+                r"C:\Program Files\App\uninstall.exe".into(),
+                vec!["/S".into()]
+            )
+        );
+        assert_eq!(
+            s(r"C:\Program Files\App\uninstall.cmd /S"),
+            (
+                r"C:\Program Files\App\uninstall.cmd".into(),
+                vec!["/S".into()]
+            )
+        );
+        assert_eq!(
+            s(r"C:\Program Files\App\uninstall.bat"),
+            (r"C:\Program Files\App\uninstall.bat".into(), vec![])
+        );
+        assert_eq!(
+            s(r#""C:\Program Files\App\uninstall.cmd" /S"#),
+            (
+                r"C:\Program Files\App\uninstall.cmd".into(),
+                vec!["/S".into()]
+            )
+        );
+        assert_eq!(
+            s(r"MsiExec.exe /X{GUID}"),
+            ("MsiExec.exe".into(), vec!["/X{GUID}".into()])
+        );
     }
 }

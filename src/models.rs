@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::process::Child;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -101,6 +103,12 @@ pub(crate) enum JobKind {
     JunkDelete,
 }
 
+pub(crate) enum LiveUpdate {
+    Network(Vec<NetEntry>),
+    Services(Vec<ServiceEntry>),
+    Processes(Vec<ProcessEntry>),
+}
+
 pub(crate) struct Job {
     pub(crate) kind: JobKind,
     pub(crate) total: usize,
@@ -139,6 +147,12 @@ pub(crate) struct SweepApp {
     pub(crate) update_checking: bool,
     pub(crate) update_manual_check: bool,
     pub(crate) update_rx: Option<Receiver<Result<Option<UpdateInfo>, String>>>,
+    pub(crate) live_tab: Arc<AtomicUsize>,
+    pub(crate) live_rx: Option<Receiver<LiveUpdate>>,
+    pub(crate) apps_rx: Option<Receiver<(String, bool, Vec<AppEntry>)>>,
+    pub(crate) service_rx: Option<Receiver<(String, String, Vec<ServiceEntry>)>>,
+    pub(crate) waker: Option<cpui::Waker>,
+    pub(crate) last_live_refresh: Instant,
     pub(crate) uninstall_child: Option<Child>,
     pub(crate) uninstall_scan: Option<(String, String)>,
     pub(crate) uninstall_finished_pending: bool,

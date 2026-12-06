@@ -148,12 +148,14 @@ pub(crate) fn sidebar(ui: &mut Ui<'_>, this: &mut SweepApp) {
                 if ui.button(text).primary().w_fill().clicked() {
                     this.tab = idx;
                     this.selected = None;
+                    this.filter.clear();
                     this.leftovers.clear();
                 }
             } else {
                 if ui.button(text).outline().w_fill().clicked() {
                     this.tab = idx;
                     this.selected = None;
+                    this.filter.clear();
                     this.leftovers.clear();
                 }
             }
@@ -285,7 +287,9 @@ pub(crate) fn header(ui: &mut Ui<'_>, this: &mut SweepApp) {
                 if ui.button("Refresh").outline().clicked() {
                     this.refresh();
                 }
-                if ui.button("Export CSV").outline().clicked() {
+                if this.current_tab() == Tab::Programs
+                    && ui.button("Export CSV").outline().clicked()
+                {
                     this.export_apps_csv();
                 }
             });
@@ -301,6 +305,10 @@ pub(crate) fn actions_bar(ui: &mut Ui<'_>, this: &mut SweepApp) {
             }
             if ui.button("Open install location").outline().clicked() {
                 this.open_install_location();
+            }
+            if ui.button("Scan leftovers").outline().clicked() && this.scan_selected_leftovers() {
+                ui.open_dialog("leftovers");
+                ui.request_repaint();
             }
         }
         Tab::WindowsApps => {
@@ -384,28 +392,38 @@ pub(crate) fn actions_bar(ui: &mut Ui<'_>, this: &mut SweepApp) {
                     .args(["/flushdns"])
                     .status();
                 this.status = match r {
-                    Ok(_) => "DNS cache flushed.".into(),
+                    Ok(s) if s.success() => "DNS cache flushed.".into(),
+                    Ok(_) => "Failed to flush the DNS cache.".into(),
                     Err(e) => format!("Failed: {}", e),
                 };
             }
             if ui.button("Clear Clipboard").outline().clicked() {
-                let _ = Command::new("cmd")
+                let r = Command::new("cmd")
                     .creation_flags(0x0800_0000)
-                    .args(["/C", "echo off | clip"])
+                    .args(["/C", "echo. | clip"])
                     .status();
-                this.status = "Clipboard cleared.".into();
+                this.status = match r {
+                    Ok(s) if s.success() => "Clipboard cleared.".into(),
+                    _ => "Failed to clear clipboard.".into(),
+                };
             }
             if ui.button("Clear Browser Caches").outline().clicked() {
                 let mut cleared = 0usize;
                 if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                    for p in [
-                        r"Google\Chrome\User Data\Default\Cache",
-                        r"Microsoft\Edge\User Data\Default\Cache",
-                        r"BraveSoftware\Brave-Browser\User Data\Default\Cache",
+                    for root in [
+                        r"Google\Chrome\User Data",
+                        r"Microsoft\Edge\User Data",
+                        r"BraveSoftware\Brave-Browser\User Data",
                     ] {
-                        let dir = std::path::PathBuf::from(&local).join(p);
-                        if dir.exists() && std::fs::remove_dir_all(&dir).is_ok() {
-                            cleared += 1;
+                        let Ok(rd) = std::fs::read_dir(std::path::PathBuf::from(&local).join(root))
+                        else {
+                            continue;
+                        };
+                        for profile in rd.flatten() {
+                            let dir = profile.path().join("Cache");
+                            if dir.exists() && std::fs::remove_dir_all(&dir).is_ok() {
+                                cleared += 1;
+                            }
                         }
                     }
                 }
@@ -418,6 +436,7 @@ pub(crate) fn actions_bar(ui: &mut Ui<'_>, this: &mut SweepApp) {
         Tab::History => {
             if ui.button("Refresh").outline().clicked() {
                 this.logs = load_logs();
+                this.backups = load_backups();
                 this.status = "Refreshed.".into();
             }
             if ui.button("Open log file").outline().clicked() {

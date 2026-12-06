@@ -1,7 +1,7 @@
 use crate::log::{append_log, load_backups, load_logs};
 use crate::models::{
-    AppEntry, BrowserExt, Job, JobKind, Leftover, NetEntry, ProcessEntry, ScanMode, ServiceEntry,
-    StartupEntry, SweepApp, Tab,
+    AppEntry, BrowserExt, Job, JobKind, Leftover, LiveUpdate, NetEntry, ProcessEntry, ScanMode,
+    ServiceEntry, StartupEntry, SweepApp, Tab,
 };
 use crate::registry::{
     backup_regkey, delete_regkey, delete_startup_entry, load_apps, load_browser_exts,
@@ -11,6 +11,9 @@ use std::collections::VecDeque;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 impl Default for SweepApp {
     fn default() -> Self {
@@ -44,6 +47,12 @@ impl Default for SweepApp {
             update_checking: false,
             update_manual_check: false,
             update_rx: None,
+            live_tab: Arc::new(AtomicUsize::new(0)),
+            live_rx: None,
+            apps_rx: None,
+            service_rx: None,
+            waker: None,
+            last_live_refresh: Instant::now(),
             uninstall_child: None,
             uninstall_scan: None,
             uninstall_finished_pending: false,
@@ -71,6 +80,124 @@ impl SweepApp {
                 self.border_color = border_colorref;
             }
             crate::native::strip_caption(h);
+        }
+    }
+
+    pub(crate) fn start_live_ticker(&mut self, waker: cpui::Waker) {
+        if self.waker.is_some() {
+            return;
+        }
+        self.waker = Some(waker.clone());
+        let live_tab = self.live_tab.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                if matches!(live_tab.load(Ordering::Relaxed), 4 | 11 | 12) {
+                    waker.wake();
+                }
+            }
+        });
+    }
+
+    fn live_interval(tab: Tab) -> Option<Duration> {
+        match tab {
+            Tab::Network | Tab::Processes => Some(Duration::from_secs(2)),
+            Tab::Services => Some(Duration::from_secs(5)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn maybe_live_refresh(&mut self) {
+        if self.live_rx.is_some() {
+            return;
+        }
+        let Some(interval) = Self::live_interval(self.current_tab()) else {
+            return;
+        };
+        if self.last_live_refresh.elapsed() < interval {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let tab = self.tab;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.live_rx = Some(rx);
+        self.last_live_refresh = Instant::now();
+        std::thread::spawn(move || {
+            let update = match tab {
+                4 => LiveUpdate::Network(load_net_connections()),
+                11 => LiveUpdate::Services(load_services()),
+                12 => LiveUpdate::Processes(load_processes()),
+                _ => return,
+            };
+            if tx.send(update).is_ok() {
+                waker.wake();
+            }
+        });
+    }
+
+    fn poll_live(&mut self) {
+        let Some(rx) = &self.live_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(update) => {
+                self.live_rx = None;
+                match update {
+                    LiveUpdate::Network(rows) if self.tab == 4 => self.apply_network(rows, false),
+                    LiveUpdate::Services(rows) if self.tab == 11 => {
+                        self.apply_services(rows, false);
+                    }
+                    LiveUpdate::Processes(rows) if self.tab == 12 => {
+                        self.apply_processes(rows, false);
+                    }
+                    _ => {}
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.live_rx = None,
+        }
+    }
+
+    fn poll_apps(&mut self) {
+        let Some(rx) = &self.apps_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((name, ok, apps)) => {
+                self.apps_rx = None;
+                let still = apps.iter().any(|a| a.name == name);
+                self.win_apps = apps;
+                self.selected = None;
+                self.status = if !ok {
+                    format!("Failed to remove {}.", name)
+                } else if still {
+                    format!("{} is still installed.", name)
+                } else {
+                    format!("Removed Windows app {}.", name)
+                };
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.apps_rx = None,
+        }
+    }
+
+    fn poll_service_action(&mut self) {
+        let Some(rx) = &self.service_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((name, msg, rows)) => {
+                self.service_rx = None;
+                let old = Some(name);
+                self.services = rows;
+                self.selected = reselect(&self.filtered_services(), old, |s| s.name.clone());
+                self.last_live_refresh = Instant::now();
+                self.status = msg;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.service_rx = None,
         }
     }
 
@@ -130,6 +257,7 @@ impl SweepApp {
         self.leftovers.clear();
         self.logs = load_logs();
         self.backups = load_backups();
+        self.last_live_refresh = Instant::now();
         self.status = format!(
             "{} programs, {} windows apps, {} startup, {} browser extensions, {} network connections, {} services, {} processes",
             self.apps.len(),
@@ -220,9 +348,20 @@ impl SweepApp {
     }
 
     pub(crate) fn refresh_network(&mut self) {
-        self.net_entries = load_net_connections();
-        self.selected = None;
-        self.status = format!("{} network connections.", self.net_entries.len());
+        let rows = load_net_connections();
+        self.apply_network(rows, true);
+    }
+
+    fn apply_network(&mut self, rows: Vec<NetEntry>, manual: bool) {
+        let old = self
+            .selected
+            .and_then(|i| self.filtered_net().get(i).map(|e| net_key(e)));
+        self.net_entries = rows;
+        self.selected = reselect(&self.filtered_net(), old, |e| net_key(e));
+        self.last_live_refresh = Instant::now();
+        if manual {
+            self.status = format!("{} network connections.", self.net_entries.len());
+        }
     }
 
     pub(crate) fn filtered_services(&self) -> Vec<&ServiceEntry> {
@@ -252,15 +391,37 @@ impl SweepApp {
     }
 
     pub(crate) fn refresh_services(&mut self) {
-        self.services = load_services();
-        self.selected = None;
-        self.status = format!("{} services.", self.services.len());
+        let rows = load_services();
+        self.apply_services(rows, true);
+    }
+
+    fn apply_services(&mut self, rows: Vec<ServiceEntry>, manual: bool) {
+        let old = self
+            .selected
+            .and_then(|i| self.filtered_services().get(i).map(|s| s.name.clone()));
+        self.services = rows;
+        self.selected = reselect(&self.filtered_services(), old, |s| s.name.clone());
+        self.last_live_refresh = Instant::now();
+        if manual {
+            self.status = format!("{} services.", self.services.len());
+        }
     }
 
     pub(crate) fn refresh_processes(&mut self) {
-        self.processes = load_processes();
-        self.selected = None;
-        self.status = format!("{} processes.", self.processes.len());
+        let rows = load_processes();
+        self.apply_processes(rows, true);
+    }
+
+    fn apply_processes(&mut self, rows: Vec<ProcessEntry>, manual: bool) {
+        let old = self
+            .selected
+            .and_then(|i| self.filtered_processes().get(i).map(|p| process_key(p)));
+        self.processes = rows;
+        self.selected = reselect(&self.filtered_processes(), old, |p| process_key(p));
+        self.last_live_refresh = Instant::now();
+        if manual {
+            self.status = format!("{} processes.", self.processes.len());
+        }
     }
 
     pub(crate) fn check_updates_async(&mut self, manual: bool) {
@@ -338,8 +499,18 @@ impl SweepApp {
     }
 
     pub(crate) fn end_process_by_pid(&mut self, pid: u32, process: &str) -> bool {
-        if pid == 0 || pid == 4 {
-            self.status = "Refusing to end a system process.".into();
+        const PROTECTED: [&str; 8] = [
+            "csrss.exe",
+            "wininit.exe",
+            "winlogon.exe",
+            "services.exe",
+            "lsass.exe",
+            "smss.exe",
+            "system",
+            "memory compression",
+        ];
+        if pid == 0 || pid == 4 || PROTECTED.iter().any(|p| process.eq_ignore_ascii_case(p)) {
+            self.status = "Refusing to end a protected system process.".into();
             return false;
         }
         match Command::new("taskkill")
@@ -400,6 +571,10 @@ impl SweepApp {
     }
 
     fn service_action(&mut self, start: bool) {
+        if self.service_rx.is_some() {
+            self.status = "Please wait for the current service action to finish.".into();
+            return;
+        }
         let Some(i) = self.selected else {
             self.status = "Select a service first".into();
             return;
@@ -408,25 +583,38 @@ impl SweepApp {
         let Some(e) = rows.get(i) else { return };
         let name = e.name.clone();
         let cmd = if start { "start" } else { "stop" };
-        let msg = match Command::new("sc")
-            .creation_flags(0x0800_0000)
-            .args([cmd, &name])
-            .status()
-        {
-            Ok(s) if s.success() => format!(
-                "{} service '{}'.",
-                if start { "Started" } else { "Stopped" },
-                name
-            ),
-            Ok(_) => format!(
-                "Failed to {} service '{}' (maybe access denied).",
-                cmd, name
-            ),
-            Err(err) => format!("Failed to {} service '{}': {}", cmd, name, err),
-        };
-        self.services = load_services();
-        self.selected = None;
-        self.status = msg;
+        let waker = self.waker.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.service_rx = Some(rx);
+        self.status = format!(
+            "{} service '{}'...",
+            if start { "Starting" } else { "Stopping" },
+            name
+        );
+        std::thread::spawn(move || {
+            let msg = match Command::new("sc")
+                .creation_flags(0x0800_0000)
+                .args([cmd, &name])
+                .status()
+            {
+                Ok(s) if s.success() => format!(
+                    "{} service '{}'.",
+                    if start { "Started" } else { "Stopped" },
+                    name
+                ),
+                Ok(_) => format!(
+                    "Failed to {} service '{}' (maybe access denied).",
+                    cmd, name
+                ),
+                Err(err) => format!("Failed to {} service '{}': {}", cmd, name, err),
+            };
+            let rows = load_services();
+            if tx.send((name, msg, rows)).is_ok()
+                && let Some(waker) = waker
+            {
+                waker.wake();
+            }
+        });
     }
 
     pub(crate) fn selected_app(&self) -> Option<AppEntry> {
@@ -441,6 +629,16 @@ impl SweepApp {
                 .map(|a| (*a).clone()),
             _ => None,
         }
+    }
+
+    pub(crate) fn scan_selected_leftovers(&mut self) -> bool {
+        let Some(app) = self.selected_app() else {
+            self.status = "Select an app first".into();
+            return false;
+        };
+        self.uninstall_scan = Some((app.name.clone(), app.install_location.clone()));
+        self.scan_leftovers_for(&app.name, &app.install_location);
+        true
     }
 
     pub(crate) fn request_uninstall(&mut self) -> bool {
@@ -508,11 +706,6 @@ impl SweepApp {
                 self.apps = load_apps(self.show_system_components);
                 if let Some((name, loc)) = self.uninstall_scan.clone() {
                     self.scan_leftovers_for(&name, &loc);
-                    if self.apps.iter().any(|a| a.name == name) {
-                        for l in &mut self.leftovers {
-                            l.checked = false;
-                        }
-                    }
                     self.uninstall_finished_pending = true;
                 }
             }
@@ -531,12 +724,20 @@ impl SweepApp {
 
     pub(crate) fn scan_leftovers_for(&mut self, name: &str, install_location: &str) {
         self.leftovers = crate::scanner::scan_leftovers(name, install_location, self.mode());
+        let still_installed = self.apps.iter().any(|a| a.name == name);
+        if still_installed {
+            for l in &mut self.leftovers {
+                l.checked = false;
+            }
+        }
         self.status = format!(
             "Found {} leftover items for '{}' ({:?}). {}",
             self.leftovers.len(),
             name,
             self.mode(),
-            if self.mode() == ScanMode::Advanced {
+            if still_installed {
+                "App still installed — nothing preselected."
+            } else if self.mode() == ScanMode::Advanced {
                 "Everything preselected — review carefully."
             } else {
                 "Files/folders preselected; registry unchecked."
@@ -596,11 +797,15 @@ impl SweepApp {
     pub(crate) fn step_work(&mut self) {
         self.poll_update();
         self.poll_uninstall();
+        self.poll_live();
+        self.poll_apps();
+        self.poll_service_action();
         let Some(kind) = self.job.as_ref().map(|j| j.kind) else {
             return;
         };
         match kind {
             JobKind::LeftoverDelete => {
+                let mut failed = Vec::new();
                 for _ in 0..25 {
                     let Some(item) = self.pending_leftovers.pop_front() else {
                         break;
@@ -616,20 +821,23 @@ impl SweepApp {
                     let ok = match item.kind.as_str() {
                         "file" => std::fs::remove_file(&item.path).map_err(|e| e.to_string()),
                         "dir" => std::fs::remove_dir_all(&item.path).map_err(|e| e.to_string()),
-                        "regkey" => {
-                            let _ = backup_regkey(&item.path);
-                            delete_regkey(&item.path)
-                        }
+                        "regkey" => match backup_regkey(&item.path) {
+                            Ok(_) => delete_regkey(&item.path),
+                            Err(e) => Err(format!("backup failed, not deleted: {}", e)),
+                        },
                         _ => Ok(()),
                     };
                     let job = self.job.as_mut().unwrap();
                     job.done += 1;
                     if let Err(e) = ok {
                         job.errors.push(format!("{}: {}", item.path, e));
+                        failed.push(item);
                     }
                 }
+                self.leftovers.extend(failed);
             }
             JobKind::JunkDelete => {
+                let mut failed = Vec::new();
                 for _ in 0..25 {
                     let Some(item) = self.pending_junk.pop_front() else {
                         break;
@@ -644,8 +852,10 @@ impl SweepApp {
                     job.done += 1;
                     if let Err(e) = ok {
                         job.errors.push(format!("{}: {}", item.path, e));
+                        failed.push(item);
                     }
                 }
+                self.junk.extend(failed);
             }
         }
         let finished = match kind {
@@ -683,11 +893,16 @@ impl SweepApp {
                 self.status = msg;
             }
             JobKind::JunkDelete => {
-                self.status = format!(
-                    "Deleted {} junk items ({} errors/skipped).",
-                    job.done - job.errors.len(),
-                    job.errors.len()
-                );
+                let failed = job.errors.len();
+                self.status = if failed == 0 {
+                    format!("Deleted {} junk items.", job.done)
+                } else {
+                    format!(
+                        "Deleted {} junk items, {} failed.",
+                        job.done - failed,
+                        failed
+                    )
+                };
             }
         }
     }
@@ -732,11 +947,12 @@ impl SweepApp {
             .args([
                 "-NoProfile",
                 "-Command",
-                "Clear-RecycleBin -Force -ErrorAction SilentlyContinue",
+                "try { Clear-RecycleBin -Force -ErrorAction Stop; exit 0 } catch { exit 1 }",
             ])
             .status();
         self.status = match r {
-            Ok(_) => "Recycle Bin cleared.".into(),
+            Ok(s) if s.success() => "Recycle Bin cleared.".into(),
+            Ok(_) => "Failed to clear the Recycle Bin (items may be in use).".into(),
             Err(e) => format!("Failed: {}", e),
         };
     }
@@ -763,6 +979,10 @@ impl SweepApp {
     }
 
     pub(crate) fn remove_windows_app(&mut self) {
+        if self.apps_rx.is_some() {
+            self.status = "Please wait for the current removal to finish.".into();
+            return;
+        }
         let Some(app) = self.selected_app() else {
             self.status = "Select a Windows app first".into();
             return;
@@ -772,18 +992,29 @@ impl SweepApp {
             self.status = "No package name found".into();
             return;
         }
-        match Command::new("powershell")
-            .creation_flags(0x0800_0000)
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("Remove-AppxPackage -Package '{}'", pkg.replace('\'', "''")),
-            ])
-            .spawn()
-        {
-            Ok(_) => self.status = format!("Removing Windows app {}...", app.name),
-            Err(e) => self.status = format!("Failed: {}", e),
-        }
+        let name = app.name.clone();
+        let waker = self.waker.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.apps_rx = Some(rx);
+        self.status = format!("Removing Windows app {}...", name);
+        std::thread::spawn(move || {
+            let ok = Command::new("powershell")
+                .creation_flags(0x0800_0000)
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!("Remove-AppxPackage -Package '{}'", pkg.replace('\'', "''")),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let apps = load_windows_apps();
+            if tx.send((name, ok, apps)).is_ok()
+                && let Some(waker) = waker
+            {
+                waker.wake();
+            }
+        });
     }
 
     pub(crate) fn delete_startup(&mut self) {
@@ -798,7 +1029,8 @@ impl SweepApp {
         match delete_startup_entry(&entry) {
             Ok(_) => {
                 let msg = format!("Deleted startup entry '{}'", entry.name);
-                self.refresh();
+                self.startups = load_startups();
+                self.selected = None;
                 self.status = msg;
             }
             Err(e) => self.status = format!("Failed to delete startup '{}': {}", entry.name, e),
@@ -851,13 +1083,21 @@ impl SweepApp {
             self.status = "Select an app first".into();
             return;
         };
-        let p = app.install_location.trim().to_string();
+        let p = app.install_location.trim().trim_matches('"').to_string();
         if p.is_empty() || !std::path::PathBuf::from(&p).exists() {
             self.status = "No install location found".into();
             return;
         }
-        let _ = Command::new("explorer.exe").arg(&p).spawn();
-        self.status = format!("Opened {}", p);
+        let path = std::path::PathBuf::from(&p);
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(&path).to_path_buf()
+        };
+        match Command::new("explorer.exe").arg(&target).spawn() {
+            Ok(_) => self.status = format!("Opened {}", target.display()),
+            Err(e) => self.status = format!("Failed to open {}: {}", target.display(), e),
+        }
     }
 
     pub(crate) fn open_browser_ext_folder(&mut self) {
@@ -869,7 +1109,28 @@ impl SweepApp {
         let Some(ext) = list.get(i) else {
             return;
         };
-        let _ = Command::new("explorer.exe").arg(&ext.path).spawn();
-        self.status = format!("Opened {}", ext.path);
+        let path = std::path::PathBuf::from(&ext.path);
+        let target = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(&path).to_path_buf()
+        };
+        match Command::new("explorer.exe").arg(&target).spawn() {
+            Ok(_) => self.status = format!("Opened {}", target.display()),
+            Err(e) => self.status = format!("Failed to open {}: {}", target.display(), e),
+        }
     }
+}
+
+fn net_key(e: &NetEntry) -> (String, String, String, u32) {
+    (e.proto.clone(), e.local.clone(), e.remote.clone(), e.pid)
+}
+
+fn process_key(p: &ProcessEntry) -> (u32, String) {
+    (p.pid, p.name.clone())
+}
+
+fn reselect<T, K: PartialEq>(rows: &[T], old: Option<K>, key: impl Fn(&T) -> K) -> Option<usize> {
+    let old = old?;
+    rows.iter().position(|row| key(row) == old)
 }

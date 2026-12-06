@@ -1,9 +1,11 @@
 use crate::models::{SweepApp, Tab};
 use cpui::{App, TableColumn, Ui};
+use std::sync::atomic::Ordering;
 
 impl App for SweepApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let status_at_start = self.status.clone();
+        self.start_live_ticker(ui.waker());
         self.step_work();
         let bg = ui.theme().background;
         let border_colorref = ((bg.b.clamp(0.0, 1.0) * 255.0) as u32) << 16
@@ -15,7 +17,12 @@ impl App for SweepApp {
             ui.open_dialog("leftovers");
             ui.request_repaint();
         }
-        if self.job.is_some() || self.update_checking || self.uninstall_child.is_some() {
+        if self.job.is_some()
+            || self.update_checking
+            || self.uninstall_child.is_some()
+            || self.apps_rx.is_some()
+            || self.service_rx.is_some()
+        {
             ui.request_repaint();
         }
         ui.column().w_fill().h_fill().children(|ui| {
@@ -116,7 +123,7 @@ let sel_before = sel;
                     }
                     Tab::Network => {
                         let rows = self.filtered_net();
-                        ui.row().gap(8).items_center().children(|ui| { crate::components::badge(ui, format!("{} connections", rows.len())); ui.text("TCP/UDP sockets with owning process (netstat).").muted(); });
+                        ui.row().gap(8).items_center().children(|ui| { crate::components::badge(ui, format!("{} connections", rows.len())); ui.text("TCP/UDP sockets with owning process (netstat). Refreshes every 2s.").muted(); });
                         let mut sel = self.selected;
 let sel_before = sel;
                         let cols = [TableColumn::new("Proto").w(70), TableColumn::new("Local Address"), TableColumn::new("Remote Address"), TableColumn::new("State").w(130), TableColumn::new("PID").w(70), TableColumn::new("Process").w(200)];
@@ -133,7 +140,7 @@ let sel_before = sel;
                     }
                     Tab::Services => {
                         let rows = self.filtered_services();
-                        ui.row().gap(8).items_center().children(|ui| { crate::components::badge(ui, format!("{} services", rows.len())); ui.text("Windows services (sc query).").muted(); });
+                        ui.row().gap(8).items_center().children(|ui| { crate::components::badge(ui, format!("{} services", rows.len())); ui.text("All Windows services (sc query). Refreshes every 5s.").muted(); });
                         let mut sel = self.selected;
 let sel_before = sel;
                         let cols = [TableColumn::new("Service").w(260), TableColumn::new("Display Name"), TableColumn::new("State").w(140)];
@@ -147,7 +154,7 @@ let sel_before = sel;
                     }
                     Tab::Processes => {
                         let rows = self.filtered_processes();
-                        ui.row().gap(8).items_center().children(|ui| { crate::components::badge(ui, format!("{} processes", rows.len())); ui.text("Sorted by memory (tasklist).").muted(); });
+                        ui.row().gap(8).items_center().children(|ui| { crate::components::badge(ui, format!("{} processes", rows.len())); ui.text("Sorted by memory (tasklist). Refreshes every 2s.").muted(); });
                         let mut sel = self.selected;
 let sel_before = sel;
                         let cols = [TableColumn::new("Process"), TableColumn::new("PID").w(80), TableColumn::new("Session").w(160), TableColumn::new("Memory").w(120)];
@@ -215,6 +222,8 @@ let sel_before = sel;
         });
         crate::components::leftovers_modal(ui, self);
         crate::components::confirm_uninstall_modal(ui, self);
+        self.live_tab.store(self.tab, Ordering::Relaxed);
+        self.maybe_live_refresh();
         if self.status != status_at_start {
             let msg = self.status.clone();
             let lower = msg.to_lowercase();
@@ -226,6 +235,7 @@ let sel_before = sel;
                 || lower.contains("select an")
                 || lower.contains("type a")
                 || lower.contains("please wait")
+                || lower.contains("refus")
             {
                 toast.danger();
             } else {

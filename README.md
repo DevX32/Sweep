@@ -8,11 +8,11 @@
 
 - **Programs**: installed apps, filter, uninstall, open install location, export CSV, leftover scan (Safe/Moderate/Advanced) with registry backup before delete.
 - **Windows Apps**: removable Appx packages.
-- **Startup**: Run keys + Startup folder entries.
-- **Browsers**: Chrome/Edge/Brave/Firefox extension folders; clear browser caches.
-- **Network**: TCP/UDP connections and listening ports (netstat) with owning process, filter, listening-only toggle, end selected process.
-- **Services**: Windows services list with start/stop selected service.
-- **Processes**: running processes sorted by memory, end selected process.
+- **Startup**: Run/RunOnce keys and user/common Startup folder entries.
+- **Browsers**: Chrome/Edge/Brave/Firefox extension folders across all profiles; clear browser caches.
+- **Network**: TCP/UDP connections and listening ports (netstat) with owning process, filter, listening-only toggle, end selected process; auto-refreshes every 2s.
+- **Services**: all Windows services (running and stopped) with start/stop selected service; auto-refreshes every 5s.
+- **Processes**: running processes sorted by memory, end selected process; auto-refreshes every 2s.
 - **Junk Cleaner / Evidence**: temp scan/delete, Recycle Bin, Recent, DNS flush, clipboard clear.
 - **History / Backups**: action log, registry backups, restore latest backup.
 - **Windows Tools**: Services, Task Scheduler, msconfig, Regedit, Disk Cleanup, and more.
